@@ -465,11 +465,36 @@ def split_for_telegram(text: str, limit: int = TG_MESSAGE_LIMIT) -> list[str]:
     return chunks
 
 
-def post_to_channel(text: str, disable_preview: bool = True) -> None:
+def _message_link(result: dict) -> str:
+    """t.me-ссылка на сообщение из ответа sendMessage/sendPhoto.
+
+    Для публичных каналов берём username; для приватных (id вида -100…)
+    — ссылку t.me/c/<id>/<message_id>, которая открывается только у участников.
+    """
+    try:
+        chat = result.get("chat") or {}
+        mid = result.get("message_id")
+        username = chat.get("username")
+        if username:
+            return f"https://t.me/{username}/{mid}"
+        chat_id = str(chat.get("id", ""))
+        if chat_id.startswith("-100"):
+            return f"https://t.me/c/{chat_id[4:]}/{mid}"
+    except Exception:
+        pass
+    return ""
+
+
+def post_to_channel(text: str, disable_preview: bool = True,
+                    chat_id: str | None = None) -> str:
+    """Публикует текст (режет на части по лимиту Telegram) в чат и возвращает
+    t.me-ссылку на первое сообщение ("" если не удалось её построить)."""
+    chat_id = chat_id or TARGET_CHANNEL
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    link = ""
     for chunk in split_for_telegram(text):
         r = httpx.post(url, json={
-            "chat_id": TARGET_CHANNEL,
+            "chat_id": chat_id,
             "text": chunk,
             "parse_mode": "HTML",
             "disable_web_page_preview": disable_preview,
@@ -481,11 +506,15 @@ def post_to_channel(text: str, disable_preview: bool = True) -> None:
                   file=sys.stderr)
             plain = re.sub(r"<[^>]+>", "", chunk)
             r2 = httpx.post(url, json={
-                "chat_id": TARGET_CHANNEL,
+                "chat_id": chat_id,
                 "text": plain,
                 "disable_web_page_preview": disable_preview,
             }, timeout=30)
             r2.raise_for_status()
+            data = r2.json()
+        if not link:
+            link = _message_link(data.get("result", {}))
+    return link
 
 
 # --------------------------------------------------------------------- main
