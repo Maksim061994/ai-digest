@@ -11,8 +11,11 @@
   4. Модель пишет строгий, но понятный разбор в стиле д.т.н. (без смайликов, со
      ссылкой на статью, с пояснением терминов, структурой идея/метод/результат/применение).
   5. Best-effort достаём из PDF ключевую иллюстрацию (крупное растровое изображение)
-     и публикуем пост картинкой + текстом. Векторные фигуры не извлекаются — тогда
-     пост выходит текстовым.
+     и публикуем подробный разбор в канал TG_DETAILED_CHANNEL (картинка + текст).
+     Векторные фигуры не извлекаются — тогда пост выходит текстовым.
+  6. Дополнительно пишем короткий анонс простыми словами для массового читателя и
+     публикуем его в основной канал TG_TARGET_CHANNEL со ссылкой на статью и на
+     пост подробного разбора.
 
 Запуск: python paper.py               — разбор за последние дни
         python paper.py --dry-run     — не постить, вывести в stdout
@@ -41,6 +44,13 @@ PAPER_TEXT_BUDGET = 45000       # сколько символов текста �
 CAPTION_LIMIT = 1024            # лимит подписи к фото в Telegram
 # Извлекать иллюстрацию из PDF. На тесных по памяти серверах можно выключить (PAPER_FIGURE=0).
 PAPER_FIGURE = os.environ.get("PAPER_FIGURE", "1") not in ("0", "false", "no", "")
+
+# Подробный разбор уходит в отдельный канал, а краткий анонс для массового читателя —
+# в основной (TG_TARGET_CHANNEL). Если TG_DETAILED_CHANNEL пуст, разбор публикуется
+# в TG_TARGET_CHANNEL как раньше, а краткий анонс пропускается.
+TG_DETAILED_CHANNEL = os.environ.get("TG_DETAILED_CHANNEL", "").strip()
+DETAILED_CHANNEL = TG_DETAILED_CHANNEL or TARGET_CHANNEL
+TEASER_ENABLED = bool(TG_DETAILED_CHANNEL) and TG_DETAILED_CHANNEL != TARGET_CHANNEL
 
 # arXiv id в ссылке (abs/pdf) или в форме "arXiv:2401.12345"
 ARXIV_RE = re.compile(r"(?:arxiv\.org/(?:abs|pdf)/|arxiv:\s*)(\d{4}\.\d{4,5})", re.I)
@@ -202,26 +212,64 @@ def _split_caption(text: str, limit: int = CAPTION_LIMIT):
     return text[:limit], text[limit:]
 
 
-def post_review(html_text: str, figure) -> None:
+def post_review(html_text: str, figure, chat_id: str) -> str:
+    """Публикует подробный разбор в `chat_id`; возвращает ссылку на первое сообщение."""
     if not figure:
-        digest.post_to_channel(html_text)
-        return
+        return digest.post_to_channel(html_text, chat_id=chat_id)
 
     data_bytes, ext, _, _ = figure
     caption, rest = _split_caption(html_text)
     r = httpx.post(
         f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
-        data={"chat_id": TARGET_CHANNEL, "caption": caption, "parse_mode": "HTML"},
+        data={"chat_id": chat_id, "caption": caption, "parse_mode": "HTML"},
         files={"photo": (f"figure.{ext}", data_bytes)},
         timeout=90,
     )
     if not r.json().get("ok"):
         print(f"[warn] sendPhoto не удался: {r.text[:300]}. Публикую текстом.",
               file=sys.stderr)
-        digest.post_to_channel(html_text)
-        return
+        return digest.post_to_channel(html_text, chat_id=chat_id)
+    link = digest._message_link(r.json().get("result", {}))
     if rest.strip():
-        digest.post_to_channel(rest)
+        digest.post_to_channel(rest, chat_id=chat_id)
+    return link
+
+
+# --------------------------------------------------- краткий обзор (анонс)
+
+
+TEASER_PROMPT_TEMPLATE = """Ты — редактор научно-популярного Telegram-канала для широкой аудитории. Ниже метаданные свежей научной статьи. Напиши КОРОТКИЙ, УВЛЕКАТЕЛЬНЫЙ анонс, который заинтересует обычного читателя и подтолкнёт его перейти по ссылке к подробному разбору.
+
+Требования:
+- Простой, живой язык без жаргона; если термин необходим — поясни его одной фразой.
+- Начни с яркого хука (одно предложение), затем 2–4 предложения: что сделали и почему это интересно или полезно обычному человеку.
+- Не пересказывай детали, не выдумывай фактов, которых нет в метаданных.
+- Без кликбейта, кричащих заглавных и перегруза эмодзи.
+- По-русски, объём 400–900 символов.
+- Ссылки не добавляй — их добавит система.
+
+Формат — HTML для Telegram (только <b>, <i>), без markdown-заборов.
+
+Название: {title}
+Авторы: {authors}
+Аннотация: {summary}
+"""
+
+
+def write_teaser(meta: dict) -> str:
+    """Короткий анонс статьи простыми словами для массового читателя."""
+    authors = ", ".join(meta["authors"][:3]) + (" и др." if len(meta["authors"]) > 3 else "")
+    prompt = TEASER_PROMPT_TEMPLATE.format(
+        title=meta["title"], authors=authors or "—", summary=meta["summary"] or "—")
+    return digest._run_llm(prompt, PAPER_MODEL)
+
+
+def post_teaser(arxiv_id: str, meta: dict, abs_url: str, detail_link: str) -> None:
+    """Публикует краткий обзор в основной канал со ссылкой на статью и на подробный разбор."""
+    teaser = write_teaser(meta)
+    footer = (f"\n\n<a href=\"{abs_url}\">arXiv:{arxiv_id}</a> · "
+              f"<a href=\"{detail_link}\">Подробный разбор</a>")
+    digest.post_to_channel(teaser + footer, disable_preview=False, chat_id=TARGET_CHANNEL)
 
 
 # --------------------------------------------------------------------- main
@@ -264,18 +312,33 @@ def run(args) -> None:
 
     print(f"[info] пишу разбор через LLM (модель {PAPER_MODEL})…")
     review = write_review(arxiv_id, meta, body)
+    abs_url = f"https://arxiv.org/abs/{arxiv_id}"
 
     if args.dry_run:
         if figure:
             preview = BASE_DIR / f"paper_preview.{figure[1]}"
             preview.write_bytes(figure[0])
             print(f"[info] превью иллюстрации сохранено: {preview}")
-        print("\n" + "=" * 60 + "\n" + review)
+        print("\n" + "=" * 60 + "\n[ПОДРОБНЫЙ РАЗБОР]\n" + review)
+        print("\n" + "=" * 60 + "\n[КРАТКИЙ ОБЗОР]\n" + write_teaser(meta))
+        print(f"\n(в краткий обзор добавятся ссылки: {abs_url} и пост подробного "
+              f"разбора в {DETAILED_CHANNEL})")
         return
 
-    print("[info] публикую разбор…")
-    post_review(review, figure)
+    print(f"[info] публикую подробный разбор в {DETAILED_CHANNEL}…")
+    detail_link = post_review(review, figure, DETAILED_CHANNEL)
     mark_reviewed(arxiv_id)
+
+    if TEASER_ENABLED and detail_link:
+        print("[info] публикую краткий обзор в основной канал…")
+        post_teaser(arxiv_id, meta, abs_url, detail_link)
+    elif not TG_DETAILED_CHANNEL:
+        print("[warn] TG_DETAILED_CHANNEL не задан — краткий обзор пропущен "
+              "(нет отдельного канала для подробного разбора)", file=sys.stderr)
+    elif not detail_link:
+        print("[warn] не удалось получить ссылку на пост — краткий обзор пропущен",
+              file=sys.stderr)
+
     print("[info] готово ✅")
 
 
@@ -285,7 +348,8 @@ def main() -> None:
                         help="не постить, вывести разбор в stdout")
     parser.add_argument("--date", help="дата отсчёта окна поиска YYYY-MM-DD (по умолчанию сегодня)")
     parser.add_argument("--id", help="принудительно разобрать конкретный arXiv id")
-    run(parser.parse_args())
+    with digest.alert_on_failure("научный разбор статьи"):
+        run(parser.parse_args())
 
 
 if __name__ == "__main__":
