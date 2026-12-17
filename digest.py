@@ -19,11 +19,13 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 import httpx
 from dotenv import load_dotenv
 from telethon import TelegramClient
+from telethon.tl.types import MessageEntityTextUrl, MessageEntityUrl
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -71,6 +73,20 @@ CHANNELS = [
 
 MAX_POST_CHARS = 2500        # обрезка очень длинных постов перед отправкой в LLM
 TG_MESSAGE_LIMIT = 4096      # лимит Telegram на одно сообщение
+
+# Ссылки на первоисточники (для тематического поиска): берём URL из текста,
+# сущностей Telegram, кнопок и web-preview; Telegram-ссылки отбрасываем.
+MAX_SOURCE_LINKS = 6         # сколько внешних ссылок оставлять у одного поста
+TELEGRAM_HOSTS = {"t.me", "telegram.me", "telegram.dog"}
+RAW_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+MD_URL_RE = re.compile(r"\[[^\]]*\]\((https?://[^)\s]+)\)", re.IGNORECASE)
+TELEGRAM_URL_RE = re.compile(
+    r"https?://(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/[^\s<>\"']+",
+    re.IGNORECASE)
+TG_SCHEME_RE = re.compile(r"tg://[^\s<>\"']+", re.IGNORECASE)
+MD_TELEGRAM_URL_RE = re.compile(
+    r"\[[^\]]*\]\(\s*https?://(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/[^)]*\)",
+    re.IGNORECASE)
 
 HISTORY_DIR = BASE_DIR / "history"   # сюда сохраняются опубликованные дайджесты
 # Сколько прошлых выпусков показывать модели, чтобы не повторять вчерашние новости
@@ -159,12 +175,120 @@ def alert_on_failure(job: str):
         raise
 
 
+# ------------------------------------------------------- ссылки на источники
+
+
+def _clean_url(url: str) -> str:
+    """Убирает обёртку/хвостовую пунктуацию, которая прилипает к URL в тексте."""
+    url = (url or "").strip().strip("<>")
+    url = url.rstrip(".,;:!?»…\"'*`")
+    while url.endswith(")") and url.count(")") > url.count("("):
+        url = url[:-1]
+    while url.endswith("]") and url.count("]") > url.count("["):
+        url = url[:-1]
+    return url
+
+
+def _is_telegram_host(host: str) -> bool:
+    host = host.lower()
+    return any(host == h or host.endswith("." + h) for h in TELEGRAM_HOSTS)
+
+
+def _is_external_source(url: str) -> bool:
+    """True для http(s)-ссылки не на Telegram-канал/пост."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    return bool(host) and not _is_telegram_host(host)
+
+
+def _unique_source_links(urls, limit: int = MAX_SOURCE_LINKS) -> list[str]:
+    result, seen = [], set()
+    for raw in urls:
+        url = _clean_url(raw)
+        if not url or not _is_external_source(url):
+            continue
+        key = url.rstrip("/")
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(url)
+        if len(result) >= limit:
+            break
+    return result
+
+
+def links_from_text(text: str) -> list[str]:
+    """Кандидаты в ссылки из markdown-ссылок и голых URL в тексте."""
+    if not text:
+        return []
+    return MD_URL_RE.findall(text) + RAW_URL_RE.findall(text)
+
+
+def strip_telegram_links(text: str) -> str:
+    """Вырезает ссылки на Telegram, чтобы модель не подменяла ими первоисточники."""
+    text = MD_TELEGRAM_URL_RE.sub("", text)
+    text = TELEGRAM_URL_RE.sub("", text)
+    text = TG_SCHEME_RE.sub("", text)
+    return re.sub(r"[ \t]{2,}", " ", text).strip()
+
+
+def extract_source_links(msg) -> list[str]:
+    """Внешние ссылки поста: из сущностей, текста, кнопок и web-preview.
+
+    Сущности важнее текста: у ссылки-анкора URL вообще нет в тексте сообщения,
+    а обычный URL может быть обрезан лимитом MAX_POST_CHARS.
+    """
+    candidates = []
+    try:
+        for entity, inner in msg.get_entities_text():
+            if isinstance(entity, MessageEntityTextUrl) and entity.url:
+                candidates.append(entity.url)
+            elif isinstance(entity, MessageEntityUrl):
+                candidates.append(inner)
+    except Exception:
+        pass
+    for attr in ("text", "raw_text"):
+        try:
+            candidates.extend(links_from_text(getattr(msg, attr) or ""))
+        except Exception:
+            pass
+    try:
+        preview = msg.web_preview
+        if preview is not None and getattr(preview, "url", None):
+            candidates.append(preview.url)
+    except Exception:
+        pass
+    try:
+        markup = msg.reply_markup
+        for row in getattr(markup, "rows", None) or []:
+            for button in getattr(row, "buttons", None) or []:
+                # старые версии Telethon хранят url прямо в кнопке,
+                # новые — внутри вложенного button.type.url
+                for obj in (button, getattr(button, "type", None)):
+                    url = getattr(obj, "url", None)
+                    if url:
+                        candidates.append(url)
+    except Exception:
+        pass
+    return _unique_source_links(candidates)
+
+
 # ---------------------------------------------------------------- сбор постов
 
 
 async def collect_posts(day_start: datetime, day_end: datetime,
-                        limit: int = 300) -> list[dict]:
-    """Собирает посты из всех каналов за интервал [day_start, day_end)."""
+                        limit: int = 300,
+                        include_links: bool = False) -> list[dict]:
+    """Собирает посты из всех каналов за интервал [day_start, day_end).
+
+    include_links=True добавляет к посту поле links — внешние ссылки на
+    первоисточники (нужно тематическому поиску; обычному дайджесту не мешает).
+    """
     posts = []
     async with TelegramClient(SESSION_FILE, API_ID, API_HASH) as client:
         for channel in CHANNELS:
@@ -184,12 +308,15 @@ async def collect_posts(day_start: datetime, day_end: datetime,
                 if len(text) < 80:          # пропускаем стикеры, «👍», короткие реплики
                     continue
                 # часть альбома: текст обычно только у первого сообщения — остальные отсеются по длине
-                posts.append({
+                post = {
                     "channel": channel,
                     "link": f"https://t.me/{channel}/{msg.id}",
                     "datetime": msg_dt.isoformat(timespec="minutes"),
                     "text": text[:MAX_POST_CHARS],
-                })
+                }
+                if include_links:
+                    post["links"] = extract_source_links(msg)
+                posts.append(post)
                 count += 1
             print(f"[info] @{channel}: {count} постов")
             await asyncio.sleep(1.5)        # бережём rate limits
